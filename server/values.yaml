@@ -1,0 +1,37 @@
+global:
+  domain: argocd.internal.foundations.cloud
+redis-ha:
+  enabled: true
+controller:
+  replicas: 1
+repoServer:
+  replicas: 2
+applicationSet:
+  replicas: 2
+server:
+  replicas: 2
+  ingress:
+    enabled: true
+    ingressClassName: alb
+    hostname: '{{ .Values.global.domain }}'
+    path: /
+    pathType: Prefix
+    # The ALB uses ACM for client TLS and opens a separate TLS connection to Argo CD.
+    tls: false
+    annotations:
+      alb.ingress.kubernetes.io/group.name: internal-albs
+      alb.ingress.kubernetes.io/group.order: "1"
+      alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
+      alb.ingress.kubernetes.io/scheme: internal
+      alb.ingress.kubernetes.io/target-type: ip
+      alb.ingress.kubernetes.io/backend-protocol: HTTPS
+      alb.ingress.kubernetes.io/healthcheck-protocol: HTTPS
+      alb.ingress.kubernetes.io/healthcheck-path: /healthz
+      # Replace this placeholder with the ACM certificate ARN for the domain.
+      alb.ingress.kubernetes.io/certificate-arn: "arn:aws:acm:<region>:<account-id>:certificate/<certificate-id>"
+      external-dns.alpha.kubernetes.io/hostname: '{{ .Values.global.domain }}.'
+configs:
+  params:
+    server.insecure: false
+  cm:
+    application.resourceTrackingMethod: annotation

@@ -1,0 +1,21 @@
+env: qa
+preprod: true
+destination:
+  namespace: qa
+applications:
+  - name: microservice-one
+    repoURL: https://github.com/github-org-name/microservice-one.git
+    path: deploy/chart
+    targetRevision: qa
+  - name: microservice-two
+    repoURL: https://github.com/github-org-name/microservice-two.git
+    path: deploy/chart
+    targetRevision: qa
+  - name: worker-one
+    repoURL: https://github.com/github-org-name/worker-one.git
+    path: deploy/chart
+    targetRevision: qa
+  - name: worker-two
+    repoURL: https://github.com/github-org-name/worker-two.git
+    path: deploy/chart
+    targetRevision: qa

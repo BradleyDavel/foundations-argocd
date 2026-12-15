@@ -1,0 +1,14 @@
+env: platform
+applications:
+  - name: monitoring
+    repoURL: https://github.com/github-org-name/foundations-monitoring.git
+    path: deploy/chart
+    targetRevision: main
+    namespace: monitoring
+    valueFiles:
+      - region/uk.yaml
+    valuesObject:
+      central:
+        enabled: true
+      remote:
+        enabled: false

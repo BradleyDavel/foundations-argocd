@@ -1,0 +1,41 @@
+# Optional server values for an external identity provider and External Secrets Operator.
+dex:
+  enabled: false
+configs:
+  cm:
+    oidc.config: |
+      name: SSO
+      issuer: https://sso.example.com
+      clientID: argocd
+      clientSecret: $argocd-sso:client-secret
+      requestedScopes: [openid, profile, email, groups, offline_access]
+      requestedIDTokenClaims:
+        groups:
+          essential: true
+      refreshTokenThreshold: 2m
+  rbac:
+    scopes: '[groups]'
+    policy.csv: |
+      g, example-readers, role:readonly
+extraObjects:
+  - apiVersion: external-secrets.io/v1
+    kind: ExternalSecret
+    metadata:
+      name: argocd-sso
+    spec:
+      refreshInterval: 10m
+      secretStoreRef:
+        kind: ClusterSecretStore
+        name: aws-secrets
+      target:
+        name: argocd-sso
+        creationPolicy: Owner
+        template:
+          metadata:
+            labels:
+              app.kubernetes.io/part-of: argocd
+      data:
+        - secretKey: client-secret
+          remoteRef:
+            key: argocd-sso
+            property: ARGOCD_SSO_CLIENT_SECRET

@@ -1,0 +1,52 @@
+{{- range .Values.applications }}
+{{- $env := required "Set env for the applications" $.Values.env }}
+{{- $name := required "Each application needs a name" .name }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ printf "%s-%s" $env $name | quote }}
+  namespace: {{ $.Release.Namespace | quote }}
+  labels:
+    env: {{ $env | quote }}
+    preprod: {{ $.Values.preprod | quote }}
+    {{- with $.Values.clusterName }}
+    cluster: {{ . | quote }}
+    {{- end }}
+  annotations:
+    argocd.argoproj.io/sync-wave: {{ dig "syncWave" $.Values.syncWave . | quote }}
+    {{- with omit (.annotations | default dict) "argocd.argoproj.io/sync-wave" }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  project: {{ .project | default $.Values.project | quote }}
+  source:
+    repoURL: {{ required "Each application needs a repoURL" .repoURL | quote }}
+    path: {{ required "Each application needs a chart path" .path | quote }}
+    targetRevision: {{ .targetRevision | default "main" | quote }}
+    helm:
+      releaseName: {{ .releaseName | default $name | quote }}
+      {{- with .valueFiles }}
+      valueFiles:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .valuesObject }}
+      valuesObject:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  destination:
+    server: {{ .server | default $.Values.destination.server | quote }}
+    namespace: {{ required "Set destination.namespace or application namespace" (.namespace | default $.Values.destination.namespace) | quote }}
+  syncPolicy:
+    {{- if eq $.Values.syncPolicy.automated true }}
+    automated:
+      prune: {{ $.Values.syncPolicy.prune }}
+      selfHeal: {{ $.Values.syncPolicy.selfHeal }}
+    {{- end }}
+    {{- with $.Values.syncOptions }}
+    syncOptions:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    retry:
+      {{- toYaml $.Values.retry | nindent 6 }}
+{{- end }}

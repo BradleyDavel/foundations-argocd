@@ -1,0 +1,21 @@
+repositories:
+  - name: argo
+    url: https://argoproj.github.io/argo-helm
+
+helmDefaults:
+  wait: true
+
+releases:
+  - name: argocd
+    namespace: argocd
+    createNamespace: true
+    chart: argo/argo-cd
+    version: "9.4.0"
+    values:
+      - server/values.yaml
+
+  - name: argocd-stack
+    namespace: argocd
+    chart: ./stack
+    needs:
+      - argocd

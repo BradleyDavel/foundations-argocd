@@ -1,0 +1,125 @@
+# Optional server values. Enable argocdNotifications in the stack and set
+# its remoteKey to the name of the secret that holds ARGOCD_SLACK_WEBHOOK_URL.
+notifications:
+  context:
+    region: example
+
+  notifiers:
+    service.webhook.slack_webhook: |
+      url: $ARGOCD_SLACK_WEBHOOK_URL
+      headers:
+        - name: Content-Type
+          value: application/json
+      retryMax: 3
+
+  subscriptions:
+    - recipients:
+        - slack_webhook
+      selector: env=prod
+      triggers:
+        - on-prod-health-alert
+        - on-prod-health-resolved
+
+  templates:
+    template.prod-health-alert: |
+      webhook:
+        slack_webhook:
+          method: POST
+          body: |
+            {
+              "text": "ArgoCD {{ .context.region }} prod health alert: {{ .app.metadata.name }} on {{ if index .app.metadata.labels "cluster" }}{{ index .app.metadata.labels "cluster" }}{{ else if .app.spec.destination.name }}{{ .app.spec.destination.name }}{{ else }}{{ .app.spec.destination.server }}{{ end }} is {{ .app.status.health.status }}",
+              "attachments": [{
+                "color": "#E96D76",
+                "title": "{{ .app.metadata.name }}",
+                "title_link": "{{ .context.argocdUrl }}/applications/{{ .app.metadata.name }}",
+                "fields": [{
+                  "title": "Region",
+                  "value": "{{ .context.region }}",
+                  "short": true
+                }, {
+                  "title": "Cluster",
+                  "value": "{{ if index .app.metadata.labels "cluster" }}{{ index .app.metadata.labels "cluster" }}{{ else if .app.spec.destination.name }}{{ .app.spec.destination.name }}{{ else }}{{ .app.spec.destination.server }}{{ end }}",
+                  "short": true
+                }, {
+                  "title": "Health",
+                  "value": "{{ .app.status.health.status }}",
+                  "short": true
+                }, {
+                  "title": "Sync",
+                  "value": "{{ .app.status.sync.status }}",
+                  "short": true
+                }, {
+                  "title": "Environment",
+                  "value": "{{ index .app.metadata.labels "env" }}",
+                  "short": true
+                }, {
+                  "title": "Repository",
+                  "value": "{{ .app.spec.source.repoURL }}",
+                  "short": false
+                }, {
+                  "title": "Revision",
+                  "value": "{{ .app.status.sync.revision }}",
+                  "short": false
+                }]
+              }]
+            }
+    template.prod-health-resolved: |
+      webhook:
+        slack_webhook:
+          method: POST
+          body: |
+            {
+              "text": "ArgoCD {{ .context.region }} prod health resolved: {{ .app.metadata.name }} on {{ if index .app.metadata.labels "cluster" }}{{ index .app.metadata.labels "cluster" }}{{ else if .app.spec.destination.name }}{{ .app.spec.destination.name }}{{ else }}{{ .app.spec.destination.server }}{{ end }} is {{ .app.status.health.status }}",
+              "attachments": [{
+                "color": "#18be52",
+                "title": "{{ .app.metadata.name }}",
+                "title_link": "{{ .context.argocdUrl }}/applications/{{ .app.metadata.name }}",
+                "fields": [{
+                  "title": "Region",
+                  "value": "{{ .context.region }}",
+                  "short": true
+                }, {
+                  "title": "Cluster",
+                  "value": "{{ if index .app.metadata.labels "cluster" }}{{ index .app.metadata.labels "cluster" }}{{ else if .app.spec.destination.name }}{{ .app.spec.destination.name }}{{ else }}{{ .app.spec.destination.server }}{{ end }}",
+                  "short": true
+                }, {
+                  "title": "Health",
+                  "value": "{{ .app.status.health.status }}",
+                  "short": true
+                }, {
+                  "title": "Sync",
+                  "value": "{{ .app.status.sync.status }}",
+                  "short": true
+                }, {
+                  "title": "Environment",
+                  "value": "{{ index .app.metadata.labels "env" }}",
+                  "short": true
+                }, {
+                  "title": "Repository",
+                  "value": "{{ .app.spec.source.repoURL }}",
+                  "short": false
+                }, {
+                  "title": "Revision",
+                  "value": "{{ .app.status.sync.revision }}",
+                  "short": false
+                }]
+              }]
+            }
+
+  triggers:
+    trigger.on-prod-health-alert: |
+      - description: Production application health is Degraded, Missing, or Unknown.
+        oncePer: app.status.health.status + ':' + app.status.health.lastTransitionTime
+        send:
+          - prod-health-alert
+        when: app.metadata.labels["env"] == 'prod' and app.status?.health.status in ['Degraded', 'Missing', 'Unknown']
+    trigger.on-prod-health-resolved: |
+      - description: Production application health has recovered after a previous health alert.
+        oncePer: app.status.health.status + ':' + app.status.health.lastTransitionTime
+        send:
+          - prod-health-resolved
+        when: |
+          let n = fromJSON(app.metadata.annotations?.["notified.notifications.argoproj.io"] ?? "{}");
+          let a = map(filter(keys(n), # contains "on-prod-health-alert"), n[#]);
+          let r = map(filter(keys(n), # contains "on-prod-health-resolved"), n[#]);
+          app.metadata.labels["env"] == 'prod' and app.status?.health.status in ['Healthy'] and len(a) > 0 and (len(r) == 0 or max(a) > max(r))

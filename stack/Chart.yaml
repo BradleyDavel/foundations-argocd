@@ -1,0 +1,6 @@
+apiVersion: v2
+name: argocd-stack
+description: Create parent Argo CD Applications for selected environments
+type: application
+version: 0.1.0
+appVersion: "1.0"

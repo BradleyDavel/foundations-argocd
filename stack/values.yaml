@@ -1,0 +1,69 @@
+# Set repoURL to the Git repository that contains the apps chart.
+repoURL: https://github.com/github-org-name/foundations-argocd.git
+path: apps
+targetRevision: main
+project: default
+region: ""
+# Use "all" for upgrades. Filtering a release can remove its other Applications.
+selectedEnvironment: all
+
+# Stack sync
+rootSyncPolicy:
+  automated: true
+  prune: true
+  selfHeal: true
+
+# Application sync
+workloadSyncPolicy:
+  automated: true
+  prune: true
+  selfHeal: true
+
+externalSecrets:
+  apiVersion: external-secrets.io/v1
+  storeName: aws-secrets
+  storeKind: ClusterSecretStore
+  refreshInterval: 10m
+
+repositoryCredentials:
+  enabled: false
+  name: argocd-github-repo-creds
+  # Use a GitHub App with read-only Contents access on the selected repositories.
+  # End the organization URL with a slash to scope the credential prefix.
+  url: ""
+  remoteKey: ""
+  properties:
+    githubAppID: ARGOCD_GITHUB_APP_ID
+    githubAppInstallationID: ARGOCD_GITHUB_APP_INSTALLATION_ID
+    githubAppPrivateKey: ARGOCD_GITHUB_APP_PRIVATE_KEY
+
+argocdNotifications:
+  enabled: false
+  name: argocd-notifications-webhook
+  secretName: argocd-notifications-secret
+  remoteKey: ""
+  property: ARGOCD_SLACK_WEBHOOK_URL
+
+# Each stack selects one or more values files relative to the apps chart.
+# Add regions: [west, east] to limit a stack to selected regions.
+stacks:
+  - name: platform-stack
+    environment: platform
+    valueFiles:
+      - environments/platform.yaml
+  - name: dev-stack
+    environment: dev
+    valueFiles:
+      - environments/dev.yaml
+  - name: qa-stack
+    environment: qa
+    valueFiles:
+      - environments/qa.yaml
+  - name: uat-stack
+    environment: uat
+    valueFiles:
+      - environments/uat.yaml
+  - name: prod-stack
+    environment: prod
+    valueFiles:
+      - environments/prod.yaml

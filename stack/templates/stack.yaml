@@ -1,0 +1,49 @@
+{{- range .Values.stacks }}
+{{- $environment := required "Each stack needs an environment" .environment }}
+{{- $regionMatches := or (not .regions) (has $.Values.region .regions) }}
+{{- $envMatches := or (eq $.Values.selectedEnvironment "all") (eq $environment $.Values.selectedEnvironment) }}
+{{- if and $regionMatches $envMatches }}
+{{- if not .valueFiles }}{{ fail "Each stack needs valueFiles relative to the apps chart" }}{{ end }}
+{{- $destination := .destination | default dict }}
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ required "Each stack needs a name" .name | quote }}
+  namespace: {{ $.Release.Namespace | quote }}
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  project: {{ .project | default $.Values.project | quote }}
+  source:
+    repoURL: {{ required "Set repoURL for the apps chart" (.repoURL | default $.Values.repoURL) | quote }}
+    path: {{ .path | default $.Values.path | quote }}
+    targetRevision: {{ .targetRevision | default $.Values.targetRevision | quote }}
+    helm:
+      valueFiles:
+        {{- range .valueFiles }}
+        - {{ required "Stack valueFiles must contain a path" . | quote }}
+        {{- end }}
+      parameters:
+        {{- range $key, $value := $.Values.workloadSyncPolicy }}
+        - name: syncPolicy.{{ $key }}
+          value: {{ $value | quote }}
+        {{- end }}
+  destination:
+    server: {{ $destination.server | default "https://kubernetes.default.svc" | quote }}
+    namespace: {{ $destination.namespace | default $.Release.Namespace | quote }}
+  syncPolicy:
+    {{- if eq $.Values.rootSyncPolicy.automated true }}
+    automated:
+      prune: {{ $.Values.rootSyncPolicy.prune }}
+      selfHeal: {{ $.Values.rootSyncPolicy.selfHeal }}
+    {{- end }}
+    syncOptions:
+      - CreateNamespace=true
+      - ApplyOutOfSyncOnly=false
+      - RespectIgnoreDifferences=false
+      - PrunePropagationPolicy=foreground
+{{- end }}
+{{- end }}
