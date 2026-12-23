@@ -231,7 +231,7 @@ jobs:
             local version=$1
             shift
             helm upgrade --install argocd argo/argo-cd -n argocd --create-namespace \
-              --version "$version" -f server/values.yaml "$@" --wait --timeout 12m
+              --version "$version" -f "${VALUES_FILE:-server/values.yaml}" "$@" --wait --timeout 12m
           }
           wait_apps() {
             local deadline=$((SECONDS+420))
@@ -250,7 +250,9 @@ jobs:
             curl -kfsS --retry 6 --retry-delay 2 --retry-connrefused "$@"
           }
           BASELINE=9.4.0
+          cp server/values.yaml /tmp/argocd-baseline-values.yaml
           if [ -n "$BASE_SHA" ]; then
+            git show "$BASE_SHA:server/values.yaml" >/tmp/argocd-baseline-values.yaml
             BASELINE=$(git show "$BASE_SHA:helmfile.yaml" | python -c 'import sys,yaml; print(next(r["version"] for r in yaml.safe_load(sys.stdin)["releases"] if r["name"]=="argocd"))')
           fi
           CANDIDATE=$(python -c 'import yaml; print(next(r["version"] for r in yaml.safe_load(open("helmfile.yaml"))["releases"] if r["name"]=="argocd"))')
@@ -260,7 +262,7 @@ jobs:
             exit 0
           fi
           echo "Testing $(git rev-parse HEAD) from chart $BASELINE to $CANDIDATE ($EXPECTED)"
-          deploy "$BASELINE"
+          VALUES_FILE=/tmp/argocd-baseline-values.yaml deploy "$BASELINE"
           kubectl -n default run network-probe --image=python:3.12-alpine --restart=Never --command -- sleep 3600
           kubectl -n default wait --for=condition=Ready pod/network-probe --timeout=3m
           if [ "$BASELINE" = 9.4.0 ]; then
@@ -286,6 +288,8 @@ jobs:
             wait_apps
           fi
           deploy "$CANDIDATE"
+          kubectl -n argocd rollout status deployment/argocd-redis-ha-haproxy --timeout=3m
+          kubectl -n argocd get deployment argocd-redis-ha-haproxy -o json | jq -e '.spec.strategy.rollingUpdate.maxSurge==0 and .spec.strategy.rollingUpdate.maxUnavailable==1 and .status.readyReplicas==3 and .status.updatedReplicas==3'
           wait_apps
           kubectl -n argocd get pods -o json | jq -e --arg expected "$EXPECTED" '
             [.items[].spec.containers[].image | select(test("argocd:v"))] as $images |
