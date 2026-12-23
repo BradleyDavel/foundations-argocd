@@ -2,6 +2,14 @@ global:
   domain: argocd.internal.foundations.cloud
 redis-ha:
   enabled: true
+  haproxy:
+    # Three replicas use hard pod anti-affinity. Roll one at a time so an
+    # upgrade also works when only three eligible Kubernetes nodes exist.
+    deploymentStrategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxSurge: 0
+        maxUnavailable: 1
 controller:
   replicas: 1
 repoServer:
