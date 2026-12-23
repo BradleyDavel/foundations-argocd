@@ -1,0 +1,247 @@
+name: Argo CD upgrade integration
+on:
+  pull_request:
+    paths:
+      - helmfile.yaml
+      - 'server/**'
+      - 'apps/**'
+      - 'stack/**'
+      - 'examples/**'
+      - '.github/workflows/argocd-upgrade.yaml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        path: [direct, staged]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Install tools and create disposable Kubernetes cluster
+        run: |
+          set -euo pipefail
+          curl -fsSLo /tmp/kind https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64
+          sudo install -m 0755 /tmp/kind /usr/local/bin/kind
+          curl -fsSLo /tmp/helm.tar.gz https://get.helm.sh/helm-v3.19.4-linux-amd64.tar.gz
+          curl -fsSLo /tmp/helm.tar.gz.sha256sum https://get.helm.sh/helm-v3.19.4-linux-amd64.tar.gz.sha256sum
+          (cd /tmp && echo "$(cut -d' ' -f1 helm.tar.gz.sha256sum)  helm.tar.gz" | sha256sum -c -)
+          tar -xzf /tmp/helm.tar.gz -C /tmp
+          sudo install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm
+          python -m pip install --user PyYAML==6.0.2
+          cat >/tmp/kind.yaml <<'EOF'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          networking:
+            disableDefaultCNI: true
+            podSubnet: 192.168.0.0/16
+          nodes:
+            - role: control-plane
+            - role: worker
+            - role: worker
+            - role: worker
+          EOF
+          kind create cluster --name argocd-test --image kindest/node:v1.34.0 --config /tmp/kind.yaml
+          kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.30.3/manifests/calico.yaml
+          kubectl -n kube-system rollout status daemonset/calico-node --timeout=10m
+          kubectl wait --for=condition=Ready node --all --timeout=5m
+          helm repo add argo https://argoproj.github.io/argo-helm
+          helm repo update
+      - name: Create synthetic Git repository from the actual stack and application templates
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/fixture/work /tmp/fixture/http
+          cp -R apps /tmp/fixture/work/
+          GIT_HOST=$(docker network inspect kind -f '{{(index .IPAM.Config 0).Gateway}}')
+          GIT_URL="http://$GIT_HOST:8081/fixture.git"
+          echo "GIT_URL=$GIT_URL" >> "$GITHUB_ENV"
+          export GIT_URL
+          python - <<'PY'
+          import os,pathlib,yaml
+          for f in pathlib.Path('/tmp/fixture/work/apps/environments').glob('*.yaml'):
+              data=yaml.safe_load(f.read_text())
+              data['applications']=[{'name':'fixture','repoURL':os.environ['GIT_URL'],
+                                    'path':'workload','targetRevision':'main'}]
+              if f.stem == 'platform':
+                  data['applications'][0]['namespace']='monitoring'
+              f.write_text(yaml.safe_dump(data))
+          PY
+          mkdir -p /tmp/fixture/work/workload/templates
+          cat >/tmp/fixture/work/workload/Chart.yaml <<'EOF'
+          apiVersion: v2
+          name: fixture
+          version: 0.1.0
+          EOF
+          cat >/tmp/fixture/work/workload/templates/deployment.yaml <<'EOF'
+          apiVersion: apps/v1
+          kind: Deployment
+          metadata:
+            name: fixture
+          spec:
+            replicas: 1
+            selector:
+              matchLabels:
+                app: fixture
+            template:
+              metadata:
+                labels:
+                  app: fixture
+              spec:
+                containers:
+                  - name: nginx
+                    image: nginx:1.28-alpine
+                    ports:
+                      - containerPort: 80
+          EOF
+          cat >/tmp/fixture/work/workload/templates/config.yaml <<'EOF'
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: fixture
+          data:
+            version: "before"
+          EOF
+          cat >/tmp/fixture/work/workload/templates/obsolete.yaml <<'EOF'
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: obsolete
+          data:
+            version: old
+          EOF
+          git -C /tmp/fixture/work init -b main
+          git -C /tmp/fixture/work -c user.name=test -c user.email=test@example.invalid add .
+          git -C /tmp/fixture/work -c user.name=test -c user.email=test@example.invalid commit -m fixture
+          git clone --bare /tmp/fixture/work /tmp/fixture/http/fixture.git
+          git -C /tmp/fixture/http/fixture.git update-server-info
+          nohup python -m http.server 8081 --bind "$GIT_HOST" --directory /tmp/fixture/http >/tmp/git-http.log 2>&1 </dev/null &
+          sleep 2
+          git ls-remote "$GIT_URL" refs/heads/main
+      - name: Upgrade and verify actual GitOps reconciliation
+        env:
+          UPGRADE_PATH: ${{ matrix.path }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          deploy() {
+            local version=$1
+            shift
+            helm upgrade --install argocd argo/argo-cd -n argocd --create-namespace \
+              --version "$version" -f server/values.yaml "$@" --wait --timeout 12m
+          }
+          wait_apps() {
+            local deadline=$((SECONDS+420))
+            while ((SECONDS<deadline)); do
+              if kubectl -n argocd get applications -o json | jq -e '
+                (.items|length)==10 and
+                all(.items[]; .status.sync.status=="Synced" and .status.health.status=="Healthy")' >/dev/null; then
+                return 0
+              fi
+              sleep 10
+            done
+            kubectl -n argocd get applications -o wide
+            return 1
+          }
+          api() {
+            curl -kfsS --retry 6 --retry-delay 2 --retry-connrefused "$@"
+          }
+          BASELINE=9.4.0
+          if [ -n "$BASE_SHA" ]; then
+            BASELINE=$(git show "$BASE_SHA:helmfile.yaml" | python -c 'import sys,yaml; print(next(r["version"] for r in yaml.safe_load(sys.stdin)["releases"] if r["name"]=="argocd"))')
+          fi
+          CANDIDATE=$(python -c 'import yaml; print(next(r["version"] for r in yaml.safe_load(open("helmfile.yaml"))["releases"] if r["name"]=="argocd"))')
+          EXPECTED=$(helm show chart argo/argo-cd --version "$CANDIDATE" | python -c 'import sys,yaml; print(yaml.safe_load(sys.stdin)["appVersion"])')
+          if [ "$UPGRADE_PATH" = staged ] && { [ "$BASELINE" != 9.4.0 ] || [ "$CANDIDATE" != 10.20.13 ]; }; then
+            echo "Staged test is specific to the v3.3 to v3.6 migration; direct path runs separately."
+            exit 0
+          fi
+          echo "Testing $(git rev-parse HEAD) from chart $BASELINE to $CANDIDATE ($EXPECTED)"
+          deploy "$BASELINE"
+          kubectl -n default run network-probe --image=python:3.12-alpine --restart=Never --command -- sleep 3600
+          kubectl -n default wait --for=condition=Ready pod/network-probe --timeout=3m
+          if [ "$BASELINE" = 9.4.0 ]; then
+            kubectl -n default exec network-probe -- python -c 'import socket; socket.create_connection(("argocd-repo-server.argocd.svc",8081),5).close()'
+          fi
+          helm upgrade --install argocd-stack ./stack -n argocd --set-string repoURL="$GIT_URL"
+          wait_apps
+          for ns in monitoring dev qa uat prod; do
+            kubectl -n "$ns" rollout status deployment/fixture --timeout=2m
+            kubectl -n "$ns" get deployment fixture -o jsonpath='{.metadata.uid}' > "/tmp/uid-$ns"
+            test "$(kubectl -n "$ns" get cm fixture -o jsonpath='{.data.version}')" = before
+          done
+          kubectl -n argocd port-forward svc/argocd-server 8443:443 >/tmp/argocd-port.log 2>&1 &
+          PF=$!
+          PASSWORD=$(kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d)
+          TOKEN=$(jq -n --arg pass "$PASSWORD" '{username:"admin",password:$pass}' | api -H 'Content-Type: application/json' -d @- https://localhost:8443/api/v1/session | jq -er .token)
+          api -H "Authorization: Bearer $TOKEN" https://localhost:8443/api/v1/applications | jq -e '(.items|length)==10'
+          kill "$PF"
+          if [ "$UPGRADE_PATH" = staged ]; then
+            deploy 10.2.2 --set-string global.image.tag=v3.4.19
+            wait_apps
+            deploy 10.11.7 --set-string global.image.tag=v3.5.13
+            wait_apps
+          fi
+          deploy "$CANDIDATE"
+          wait_apps
+          kubectl -n argocd get pods -o json | jq -e --arg expected "$EXPECTED" '
+            [.items[].spec.containers[].image | select(test("argocd:v"))] as $images |
+            ($images|length)>0 and all($images[]; endswith(":" + $expected))'
+          test "$(kubectl -n argocd get networkpolicies -o json | jq '.items|length')" -gt 0
+          kubectl -n default exec network-probe -- python -c 'import socket; socket.gethostbyname("argocd-repo-server.argocd.svc")'
+          kubectl -n default exec -i network-probe -- python - <<'PY'
+          import socket
+          try:
+              socket.create_connection(("argocd-repo-server.argocd.svc",8081),5).close()
+          except TimeoutError:
+              print("NetworkPolicy blocked unauthorized repo-server access")
+          else:
+              raise SystemExit("Unexpected access to repo-server")
+          PY
+          kubectl auth can-i get applications.argoproj.io -n argocd --as=system:serviceaccount:argocd:argocd-notifications-controller | grep -x yes
+          helm template argocd argo/argo-cd -n argocd --version "$CANDIDATE" -f server/values.yaml -f examples/oidc.yaml -f examples/notifications.yaml >/tmp/optional-integrations.yaml
+          helm template argocd-stack ./stack -n argocd --set repositoryCredentials.enabled=true --set repositoryCredentials.remoteKey=fixture-git --set repositoryCredentials.url=https://example.invalid/ --set argocdNotifications.enabled=true --set argocdNotifications.remoteKey=fixture-webhook >/tmp/optional-secrets.yaml
+          kubectl -n argocd port-forward svc/argocd-server 8443:443 >/tmp/argocd-port.log 2>&1 &
+          api https://localhost:8443/healthz
+          api -H "Authorization: Bearer $TOKEN" https://localhost:8443/api/v1/applications | jq -e '(.items|length)==10'
+          for ns in monitoring dev qa uat prod; do
+            test "$(cat "/tmp/uid-$ns")" = "$(kubectl -n "$ns" get deployment fixture -o jsonpath='{.metadata.uid}')"
+            kubectl -n "$ns" rollout status deployment/fixture --timeout=2m
+          done
+          sed -i 's/version: "before"/version: "after"/' /tmp/fixture/work/workload/templates/config.yaml
+          rm /tmp/fixture/work/workload/templates/obsolete.yaml
+          git -C /tmp/fixture/work add -A
+          git -C /tmp/fixture/work -c user.name=test -c user.email=test@example.invalid commit -m update
+          git -C /tmp/fixture/work push /tmp/fixture/http/fixture.git main
+          git -C /tmp/fixture/http/fixture.git update-server-info
+          for app in $(kubectl -n argocd get applications -o name); do
+            kubectl -n argocd annotate "$app" argocd.argoproj.io/refresh=hard --overwrite
+          done
+          for ns in monitoring dev qa uat prod; do
+            deadline=$((SECONDS+300))
+            until [ "$(kubectl -n "$ns" get cm fixture -o jsonpath='{.data.version}')" = after ] && ! kubectl -n "$ns" get cm obsolete >/dev/null 2>&1; do
+              test "$SECONDS" -lt "$deadline"
+              sleep 5
+            done
+            test "$(cat "/tmp/uid-$ns")" = "$(kubectl -n "$ns" get deployment fixture -o jsonpath='{.metadata.uid}')"
+          done
+          wait_apps
+          echo "Verified five parent and five child Applications, persistent workload identities, existing API session, new Git sync and pruning."
+      - name: Diagnostics
+        if: failure()
+        run: |
+          kubectl get nodes -o wide || true
+          kubectl -n argocd get pods,svc,networkpolicy,applications -o wide || true
+          kubectl -n argocd get events --sort-by=.lastTimestamp | tail -80 || true
+          kubectl -n argocd logs -l app.kubernetes.io/name=argocd-repo-server --tail=80 || true
+          kubectl -n argocd logs -l app.kubernetes.io/name=argocd-application-controller --tail=80 || true
+          tail -50 /tmp/git-http.log || true
+      - name: Delete disposable cluster
+        if: always()
+        run: kind delete cluster --name argocd-test
