@@ -146,8 +146,10 @@ jobs:
                              REMOTE_ADDR=self.client_address[0])
                   result = subprocess.run(['git', 'http-backend'], env=env,
                                           input=self.rfile.read(length), capture_output=True)
-                  if result.returncode != 0:
+                  if result.stderr:
                       print(result.stderr.decode(errors='replace'), flush=True)
+                  if result.returncode != 0:
+                      print(result.stdout[:500], flush=True)
                       self.send_error(500)
                       return
                   headers, sep, body = result.stdout.partition(b'\r\n\r\n')
@@ -208,7 +210,8 @@ jobs:
           EOF
           kubectl -n default expose deployment fixture-git --port=80 --target-port=8080
           kubectl -n default rollout status deployment/fixture-git --timeout=5m
-          tar -C /tmp/fixture/http -cf - fixture.git | kubectl -n default exec -i deployment/fixture-git -- tar -C /srv/git -xf -
+          tar -C /tmp/fixture/http -cf - fixture.git | kubectl -n default exec -i deployment/fixture-git -- tar --no-same-owner -C /srv/git -xf -
+          kubectl -n default exec deployment/fixture-git -- git -C /srv/git/fixture.git rev-parse HEAD
           kubectl -n default port-forward svc/fixture-git 18081:80 >/tmp/git-http.log 2>&1 &
           GIT_PF=$!
           sleep 2
@@ -314,7 +317,8 @@ jobs:
           git -C /tmp/fixture/work -c user.name=test -c user.email=test@example.invalid commit -m update
           git -C /tmp/fixture/work push /tmp/fixture/http/fixture.git main
           git -C /tmp/fixture/http/fixture.git update-server-info
-          tar -C /tmp/fixture/http -cf - fixture.git | kubectl -n default exec -i deployment/fixture-git -- tar -C /srv/git -xf -
+          tar -C /tmp/fixture/http -cf - fixture.git | kubectl -n default exec -i deployment/fixture-git -- tar --no-same-owner -C /srv/git -xf -
+          kubectl -n default exec deployment/fixture-git -- git -C /srv/git/fixture.git rev-parse HEAD
           for app in $(kubectl -n argocd get applications -o name); do
             kubectl -n argocd annotate "$app" argocd.argoproj.io/refresh=hard --overwrite
           done
