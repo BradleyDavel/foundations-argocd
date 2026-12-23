@@ -59,8 +59,7 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/fixture/work /tmp/fixture/http
           cp -R apps /tmp/fixture/work/
-          GIT_HOST=$(docker network inspect kind -f '{{(index .IPAM.Config 0).Gateway}}')
-          GIT_URL="http://$GIT_HOST:8081/fixture.git"
+          GIT_URL="http://fixture-git.default.svc.cluster.local/fixture.git"
           echo "GIT_URL=$GIT_URL" >> "$GITHUB_ENV"
           export GIT_URL
           python - <<'PY'
@@ -121,9 +120,15 @@ jobs:
           git -C /tmp/fixture/work -c user.name=test -c user.email=test@example.invalid commit -m fixture
           git clone --bare /tmp/fixture/work /tmp/fixture/http/fixture.git
           git -C /tmp/fixture/http/fixture.git update-server-info
-          nohup python -m http.server 8081 --bind "$GIT_HOST" --directory /tmp/fixture/http >/tmp/git-http.log 2>&1 </dev/null &
+          kubectl -n default create deployment fixture-git --image=nginx:1.28-alpine
+          kubectl -n default expose deployment fixture-git --port=80
+          kubectl -n default rollout status deployment/fixture-git --timeout=3m
+          tar -C /tmp/fixture/http -cf - fixture.git | kubectl -n default exec -i deployment/fixture-git -- tar -C /usr/share/nginx/html -xf -
+          kubectl -n default port-forward svc/fixture-git 18081:80 >/tmp/git-http.log 2>&1 &
+          GIT_PF=$!
           sleep 2
-          git ls-remote "$GIT_URL" refs/heads/main
+          git ls-remote http://localhost:18081/fixture.git refs/heads/main
+          kill "$GIT_PF"
       - name: Upgrade and verify actual GitOps reconciliation
         env:
           UPGRADE_PATH: ${{ matrix.path }}
@@ -220,6 +225,7 @@ jobs:
           git -C /tmp/fixture/work -c user.name=test -c user.email=test@example.invalid commit -m update
           git -C /tmp/fixture/work push /tmp/fixture/http/fixture.git main
           git -C /tmp/fixture/http/fixture.git update-server-info
+          tar -C /tmp/fixture/http -cf - fixture.git | kubectl -n default exec -i deployment/fixture-git -- tar -C /usr/share/nginx/html -xf -
           for app in $(kubectl -n argocd get applications -o name); do
             kubectl -n argocd annotate "$app" argocd.argoproj.io/refresh=hard --overwrite
           done
@@ -241,6 +247,7 @@ jobs:
           kubectl -n argocd get events --sort-by=.lastTimestamp | tail -80 || true
           kubectl -n argocd logs -l app.kubernetes.io/name=argocd-repo-server --tail=80 || true
           kubectl -n argocd logs -l app.kubernetes.io/name=argocd-application-controller --tail=80 || true
+          kubectl -n default logs deployment/fixture-git --tail=60 || true
           tail -50 /tmp/git-http.log || true
       - name: Delete disposable cluster
         if: always()
