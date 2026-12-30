@@ -2,6 +2,8 @@ global:
   domain: argocd.internal.foundations.cloud
 redis-ha:
   enabled: true
+  image:
+    tag: 8.6.10-alpine@sha256:5624857f9a20b7d187dcf8d14b2aa7a5e4bf853ffb8658ceb83b6dfa74d6ab22
   haproxy:
     # Three replicas use hard pod anti-affinity. Roll one at a time so an
     # upgrade also works when only three eligible Kubernetes nodes exist.
