@@ -310,8 +310,8 @@ jobs:
           verify_redis
           for sa in argocd-redis-ha argocd-redis-ha-haproxy; do
             kubectl auth can-i get endpointslices.discovery.k8s.io -n argocd --as="system:serviceaccount:argocd:$sa" | grep -x yes
-            kubectl auth can-i list endpointslices.discovery.k8s.io -n argocd --as="system:serviceaccount:argocd:$sa" | grep -x no
-            kubectl auth can-i get endpointslices.discovery.k8s.io -n default --as="system:serviceaccount:argocd:$sa" | grep -x no
+            test "$(kubectl auth can-i list endpointslices.discovery.k8s.io -n argocd --as="system:serviceaccount:argocd:$sa" || true)" = no
+            test "$(kubectl auth can-i get endpointslices.discovery.k8s.io -n default --as="system:serviceaccount:argocd:$sa" || true)" = no
           done
           helm template argocd argo/argo-cd -n argocd --version "$BASELINE" -f /tmp/argocd-baseline-values.yaml >/tmp/base-rbac.yaml
           helm template argocd argo/argo-cd -n argocd --version "$CANDIDATE" -f server/values.yaml >/tmp/new-rbac.yaml
@@ -351,6 +351,12 @@ jobs:
           replicauid=$(kubectl -n argocd get pod "${victims[1]}" -o jsonpath='{.metadata.uid}')
           echo "Force deleting primary and replica ${victims[*]}; surviving member $survivor ($survivoruid)"
           kubectl -n argocd delete pod "${victims[@]}" --grace-period=0 --force --wait=false
+          deadline=$((SECONDS+540))
+          until first=$(kubectl -n argocd get pod "${victims[0]}" -o jsonpath='{.metadata.uid}' 2>/dev/null) && second=$(kubectl -n argocd get pod "${victims[1]}" -o jsonpath='{.metadata.uid}' 2>/dev/null) && [ "$first" != "$olduid" ] && [ "$second" != "$replicauid" ]; do
+            test "$SECONDS" -lt "$deadline"
+            sleep 3
+          done
+          kubectl -n argocd wait --for=condition=Ready pod/"${victims[0]}" pod/"${victims[1]}" pod/"$survivor" --timeout=9m
           kubectl -n argocd rollout status sts/argocd-redis-ha-server --timeout=9m
           test "$survivoruid" = "$(kubectl -n argocd get pod "$survivor" -o jsonpath='{.metadata.uid}')"
           test "$olduid" != "$(kubectl -n argocd get pod "${victims[0]}" -o jsonpath='{.metadata.uid}')"
