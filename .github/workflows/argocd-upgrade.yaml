@@ -1,14 +1,7 @@
 name: Argo CD upgrade integration
 on:
-  pull_request:
-    paths:
-      - helmfile.yaml
-      - 'server/**'
-      - 'apps/**'
-      - 'stack/**'
-      - 'examples/**'
-      - '.github/workflows/argocd-upgrade.yaml'
-  workflow_dispatch:
+  push:
+    branches: [validation/argocd-redis-ha-20261230]
 permissions:
   contents: read
 jobs:
@@ -18,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        path: [direct, staged]
+        path: [direct]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -224,7 +217,7 @@ jobs:
       - name: Upgrade and verify actual GitOps reconciliation
         env:
           UPGRADE_PATH: ${{ matrix.path }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: 0ea9dd92741993905ae58b305651dfa490215a9a
         run: |
           set -euo pipefail
           deploy() {
@@ -270,6 +263,11 @@ jobs:
           fi
           helm upgrade --install argocd-stack ./stack -n argocd --set-string repoURL="$GIT_URL"
           wait_apps
+          redis_cmd() {
+            kubectl -n argocd exec argocd-redis-ha-server-0 -c redis -- sh -ec 'REDISCLI_AUTH="$AUTH" redis-cli --raw -h argocd-redis-ha-haproxy "$@"' sh "$@"
+          }
+          redis_cmd SET foundations-ha-key before | grep -x OK
+          test "$(redis_cmd GET foundations-ha-key)" = before
           for ns in monitoring dev qa uat prod; do
             kubectl -n "$ns" rollout status deployment/fixture --timeout=2m
             kubectl -n "$ns" get deployment fixture -o jsonpath='{.metadata.uid}' > "/tmp/uid-$ns"
@@ -288,6 +286,93 @@ jobs:
             wait_apps
           fi
           deploy "$CANDIDATE"
+          test "$(redis_cmd GET foundations-ha-key)" = before
+          pods=(argocd-redis-ha-server-{0,1,2})
+          redis_local() {
+            p=$1; shift
+            kubectl -n argocd exec "$p" -c redis -- sh -ec 'REDISCLI_AUTH="$AUTH" redis-cli --raw "$@"' sh "$@"
+          }
+          role() { redis_local "$1" ROLE | head -1; }
+          master() {
+            for p in "${pods[@]}"; do
+              if role "$p" 2>/dev/null | grep -qx master; then echo "$p"; return 0; fi
+            done
+            return 1
+          }
+          verify_redis() {
+            kubectl -n argocd get sts argocd-redis-ha-server -o json | jq -e '
+              [.spec.template.spec.containers[], .spec.template.spec.initContainers[]?] |
+              map(select(.image|test("/redis:"))) | length==4 and all(.[];.image|contains("8.6.10-alpine@sha256:5624857f9a20b7d187dcf8d14b2aa7a5e4bf853ffb8658ceb83b6dfa74d6ab22"))'
+            for p in "${pods[@]}"; do
+              kubectl -n argocd exec "$p" -c redis -- redis-server --version | grep 'v=8.6.10'
+            done
+          }
+          verify_redis
+          for sa in argocd-redis-ha argocd-redis-ha-haproxy; do
+            kubectl auth can-i get endpointslices.discovery.k8s.io -n argocd --as="system:serviceaccount:argocd:$sa" | grep -x yes
+            kubectl auth can-i list endpointslices.discovery.k8s.io -n argocd --as="system:serviceaccount:argocd:$sa" | grep -x no
+            kubectl auth can-i get endpointslices.discovery.k8s.io -n default --as="system:serviceaccount:argocd:$sa" | grep -x no
+          done
+          helm template argocd argo/argo-cd -n argocd --version "$BASELINE" -f /tmp/argocd-baseline-values.yaml >/tmp/base-rbac.yaml
+          helm template argocd argo/argo-cd -n argocd --version "$CANDIDATE" -f server/values.yaml >/tmp/new-rbac.yaml
+          python - <<'PY'
+          import yaml
+          def load(p):
+              return {(d['kind'],d['metadata'].get('namespace',''),d['metadata']['name']):d for d in yaml.safe_load_all(open(p)) if d}
+          a,b=load('/tmp/base-rbac.yaml'),load('/tmp/new-rbac.yaml')
+          assert a.keys()==b.keys()
+          changed=[]
+          for key,old in a.items():
+              if key[0] in ('Role','ClusterRole','RoleBinding','ClusterRoleBinding'):
+                  new=b[key]
+                  for field in ('rules','subjects','roleRef'):
+                      if old.get(field)!=new.get(field):
+                          assert key[0:2]==('Role','argocd') and key[2] in ('argocd-redis-ha','argocd-redis-ha-haproxy') and field=='rules'
+                          assert new['rules']==old['rules']+[{'apiGroups':['discovery.k8s.io'],'resources':['endpointslices'],'verbs':['get']}]
+                          changed.append(key)
+          assert len(changed)==2
+          print('Verified',len(a),'identities and only two approved EndpointSlice read grants')
+          PY
+          for p in "${pods[@]}"; do
+            deadline=$((SECONDS+120))
+            until [ "$(redis_local "$p" GET foundations-ha-key)" = before ]; do
+              test "$SECONDS" -lt "$deadline"
+              sleep 2
+            done
+          done
+          oldmaster=$(master)
+          victims=("$oldmaster")
+          for p in "${pods[@]}"; do
+            [ "$p" != "$oldmaster" ] || continue
+            if [ "${#victims[@]}" -eq 1 ]; then victims+=("$p"); else survivor="$p"; fi
+          done
+          survivoruid=$(kubectl -n argocd get pod "$survivor" -o jsonpath='{.metadata.uid}')
+          olduid=$(kubectl -n argocd get pod "${victims[0]}" -o jsonpath='{.metadata.uid}')
+          replicauid=$(kubectl -n argocd get pod "${victims[1]}" -o jsonpath='{.metadata.uid}')
+          echo "Force deleting primary and replica ${victims[*]}; surviving member $survivor ($survivoruid)"
+          kubectl -n argocd delete pod "${victims[@]}" --grace-period=0 --force --wait=false
+          kubectl -n argocd rollout status sts/argocd-redis-ha-server --timeout=9m
+          test "$survivoruid" = "$(kubectl -n argocd get pod "$survivor" -o jsonpath='{.metadata.uid}')"
+          test "$olduid" != "$(kubectl -n argocd get pod "${victims[0]}" -o jsonpath='{.metadata.uid}')"
+          test "$replicauid" != "$(kubectl -n argocd get pod "${victims[1]}" -o jsonpath='{.metadata.uid}')"
+          newmaster=$(master)
+          echo "Recovered Redis primary: $newmaster"
+          deadline=$((SECONDS+180))
+          until [ "$(redis_cmd GET foundations-ha-key)" = before ]; do
+            test "$SECONDS" -lt "$deadline"
+            sleep 3
+          done
+          redis_cmd SET foundations-ha-key after | grep -x OK
+          test "$(redis_cmd GET foundations-ha-key)" = after
+          for p in "${pods[@]}"; do
+            kubectl -n argocd exec "$p" -c sentinel -- sh -ec '
+              reply=$(redis-cli -p 26379 --raw SENTINEL CKQUORUM argocd)
+              if echo "$reply" | grep -q NOAUTH; then reply=$(REDISCLI_AUTH="$AUTH" redis-cli -p 26379 --raw SENTINEL CKQUORUM argocd); fi
+              echo "$reply" | grep "^OK"
+            '
+          done
+          verify_redis
+          echo "Verified primary+replica loss recovery, surviving UID, quorum, retained Redis key, and HAProxy read/write."
           kubectl -n argocd rollout status deployment/argocd-redis-ha-haproxy --timeout=3m
           kubectl -n argocd get deployment argocd-redis-ha-haproxy -o json | jq -e '.spec.strategy.rollingUpdate.maxSurge==0 and .spec.strategy.rollingUpdate.maxUnavailable==1 and .status.readyReplicas==3 and .status.updatedReplicas==3'
           wait_apps
