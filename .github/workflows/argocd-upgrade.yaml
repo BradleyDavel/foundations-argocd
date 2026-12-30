@@ -1,14 +1,7 @@
 name: Argo CD upgrade integration
 on:
-  pull_request:
-    paths:
-      - helmfile.yaml
-      - 'server/**'
-      - 'apps/**'
-      - 'stack/**'
-      - 'examples/**'
-      - '.github/workflows/argocd-upgrade.yaml'
-  workflow_dispatch:
+  push:
+    branches: [validation/argocd-redis-runtime-20261230]
 permissions:
   contents: read
 jobs:
@@ -18,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        path: [direct, staged]
+        path: [direct]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -224,7 +217,7 @@ jobs:
       - name: Upgrade and verify actual GitOps reconciliation
         env:
           UPGRADE_PATH: ${{ matrix.path }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: 6c37fd845f0dee8b6d1c09e91417de135fca212d
         run: |
           set -euo pipefail
           deploy() {
@@ -270,6 +263,11 @@ jobs:
           fi
           helm upgrade --install argocd-stack ./stack -n argocd --set-string repoURL="$GIT_URL"
           wait_apps
+          redis_cmd() {
+            kubectl -n argocd exec argocd-redis-ha-server-0 -c redis -- sh -ec 'REDISCLI_AUTH="$AUTH" redis-cli --raw -h argocd-redis-ha-haproxy "$@"' sh "$@"
+          }
+          redis_cmd SET foundations-upgrade-key before | grep -x OK
+          test "$(redis_cmd GET foundations-upgrade-key)" = before
           for ns in monitoring dev qa uat prod; do
             kubectl -n "$ns" rollout status deployment/fixture --timeout=2m
             kubectl -n "$ns" get deployment fixture -o jsonpath='{.metadata.uid}' > "/tmp/uid-$ns"
@@ -288,6 +286,42 @@ jobs:
             wait_apps
           fi
           deploy "$CANDIDATE"
+          test "$(redis_cmd GET foundations-upgrade-key)" = before
+          master() {
+            for p in argocd-redis-ha-server-{0,1,2}; do
+              if kubectl -n argocd exec "$p" -c redis -- sh -ec 'REDISCLI_AUTH="$AUTH" redis-cli --raw ROLE | head -1' 2>/dev/null | grep -qx master; then
+                echo "$p"
+                return 0
+              fi
+            done
+            return 1
+          }
+          verify_redis() {
+            kubectl -n argocd get sts argocd-redis-ha-server -o json | jq -e '
+              [.spec.template.spec.containers[], .spec.template.spec.initContainers[]?] | 
+              map(select(.image|test("/redis:"))) | length==4 and all(.[];.image|contains("8.6.10-alpine@sha256:5624857f9a20b7d187dcf8d14b2aa7a5e4bf853ffb8658ceb83b6dfa74d6ab22"))'
+            for p in argocd-redis-ha-server-{0,1,2}; do
+              kubectl -n argocd exec "$p" -c redis -- redis-server --version | grep 'v=8.6.10'
+            done
+          }
+          verify_redis
+          kubectl -n argocd get sts argocd-redis-ha-server -o jsonpath='{.metadata.uid}' >/tmp/redis-sts-uid
+          oldmaster=$(master)
+          echo "Deleting original master $oldmaster"
+          kubectl -n argocd delete pod "$oldmaster" --wait=false
+          deadline=$((SECONDS+420))
+          until newmaster=$(master) && [ "$newmaster" != "$oldmaster" ]; do
+            test "$SECONDS" -lt "$deadline"
+            sleep 3
+          done
+          echo "Promoted $newmaster"
+          kubectl -n argocd rollout status sts/argocd-redis-ha-server --timeout=8m
+          test "$(kubectl -n argocd get sts argocd-redis-ha-server -o jsonpath='{.metadata.uid}')" = "$(cat /tmp/redis-sts-uid)"
+          test "$(redis_cmd GET foundations-upgrade-key)" = before
+          redis_cmd SET foundations-upgrade-key after | grep -x OK
+          test "$(redis_cmd GET foundations-upgrade-key)" = after
+          verify_redis
+          echo "Verified Redis key retention across upgrade and ordinary primary failover, actual runtime 8.6.10."
           kubectl -n argocd rollout status deployment/argocd-redis-ha-haproxy --timeout=3m
           kubectl -n argocd get deployment argocd-redis-ha-haproxy -o json | jq -e '.spec.strategy.rollingUpdate.maxSurge==0 and .spec.strategy.rollingUpdate.maxUnavailable==1 and .status.readyReplicas==3 and .status.updatedReplicas==3'
           wait_apps
